@@ -20,7 +20,7 @@
     "IsTestingExclusive": false,
     "DownloadLinkInstall": "https://github.com/RaylaPetal/cummy/releases/download/v2.7.2.9/Cummy-2.7.2.9.zip",
     "DownloadLinkUpdate": "https://github.com/RaylaPetal/cummy/releases/download/v2.7.2.9/Cummy-2.7.2.9.zip",
-    "Changelog": "- Fixed Cummy constantly showing \"Checking your skin...\" and \"Compositing...\" every few seconds when using Proteus, even though nothing changed. Cummy now only re-reads your skin when a mod that actually affects the skin under your layers changes, so Proteus no longer rebuilds your body over and over.",
+    "Changelog": "- Your character is redrawn much less often, so emotes and dances aren't interrupted as much. With Glamourer installed, new body layers now appear without redrawing you (faces still need a redraw).\n- Drying and dripping wait while you're dancing, emoting or sitting, and show when you stop. Anything a partner does still shows straight away.\n- Drips and drying that are due within a couple of minutes of each other now happen together, so they cause one update instead of several. The countdowns in the main window show the new times.",
     "LastUpdate": "1795197106"
   }
 ]
