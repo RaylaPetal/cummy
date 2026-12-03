@@ -20,7 +20,7 @@
     "IsTestingExclusive": false,
     "DownloadLinkInstall": "https://github.com/RaylaPetal/cummy/releases/download/v2.7.3.0/Cummy-2.7.3.0.zip",
     "DownloadLinkUpdate": "https://github.com/RaylaPetal/cummy/releases/download/v2.7.3.0/Cummy-2.7.3.0.zip",
-    "Changelog": "- Your character is redrawn much less often, so emotes and dances aren't interrupted as much. With Glamourer installed, new body layers now appear without redrawing you (faces still need a redraw).\n- Drying and dripping wait while you're dancing, emoting or sitting, and show when you stop. Anything a partner does still shows straight away.\n- Drips and drying that are due within a couple of minutes of each other now happen together, so they cause one update instead of several. The countdowns in the main window show the new times.",
+    "Changelog": "- Fixed your character being redrawn over and over (and Cummy stuck on \"Waiting for your character to finish loading\") after 2.7.3.0. New layers are shown with a normal redraw again.\n- Fixed layers disappearing with Proteus when a Glamourer design is applied: Cummy now puts its layers back if another plugin turns them off.\n- Drying and dripping still wait while you're emoting or sitting, and changes due close together still happen at once.",
     "LastUpdate": "1796331337"
   }
 ]
