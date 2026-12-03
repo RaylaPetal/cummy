@@ -57,6 +57,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly QuickLayerWindow quickLayerWindow;
     private readonly WashOffService washOff;
     private readonly DripService drip;
+    private readonly TimedChangesService timedChanges;
     private readonly MoodlesIpc moodles;
     private readonly MoodleService moodleService;
     private readonly PluginRelay relay;
@@ -71,6 +72,7 @@ public sealed class Plugin : IDalamudPlugin
 
         layers = new LayerState(Configuration);
         drip = new DripService(Configuration, layers);
+        timedChanges = new TimedChangesService(Configuration, layers, drip);
         sender = new ChatSender();
         listener = new ChatListener();
         creampies = new CreampieService(Configuration, layers);
@@ -91,7 +93,7 @@ public sealed class Plugin : IDalamudPlugin
         dripRings = new DripRings(Configuration, layers, creampies, glamourer);
         dripVfx = new DripVfx(managedMod, dripRings, penumbra);   // rebuilds the effects before the rings move
         compositor = new CompositorService(penumbra, layers, DataManager, overlaySources, Configuration, proteus, pluginOverlays,
-                                           managedMod);
+                                           managedMod, glamourer);
         moodles = new MoodlesIpc(PluginInterface);
         moodleService = new MoodleService(Configuration, layers, pairing, moodles);
         relay = new PluginRelay(Configuration, layers, sender, listener);
@@ -100,7 +102,7 @@ public sealed class Plugin : IDalamudPlugin
         settingsWindow = new SettingsWindow(Configuration, layers, pairing, overlaySources, compositor, moodles, moodleService, drip, api, relay, pluginOverlays, creampies,
                                           dripRings, outbox);
         pickerWindow = new LayerPickerWindow(pairing);
-        mainWindow = new MainWindow(Configuration, layers, pairing, compositor, drip, pickerWindow, ToggleConfigUi, creampies);
+        mainWindow = new MainWindow(Configuration, layers, pairing, compositor, timedChanges, pickerWindow, ToggleConfigUi, creampies);
         inviteWindow = new InviteWindow(pairing);
         WindowSystem.AddWindow(mainWindow);
         WindowSystem.AddWindow(settingsWindow);
@@ -130,6 +132,7 @@ public sealed class Plugin : IDalamudPlugin
         api.Dispose();
         relay.Dispose();
         washOff.Dispose();
+        timedChanges.Dispose();
         drip.Dispose();
         moodleService.Dispose();
         moodles.Dispose();

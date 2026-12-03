@@ -36,6 +36,13 @@ public sealed class CompositorService : IDisposable
     /// How long to wait for Penumbra to serve a rewritten manifest before redrawing anyway.
     private static readonly TimeSpan LiveTimeout = TimeSpan.FromSeconds(3);
 
+    /// How long an in-place refresh has to load the new texture before the character is redrawn instead.
+    private static readonly TimeSpan VerifyTimeout = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan VerifyPoll = TimeSpan.FromMilliseconds(250);
+
+    /// How often a run held for an emote checks whether the emote ended.
+    private static readonly TimeSpan HoldPoll = TimeSpan.FromMilliseconds(500);
+
     /// While our overlay is published, Penumbra answers every skin path with our own file, so a skin mod the wearer
     /// switched to is invisible. On a mod-setting change we empty the mod, let Penumbra rebuild, and read the real
     /// upstream (Proteus's "prime"). How long to wait for Penumbra to stop answering with our file.
@@ -87,8 +94,13 @@ public sealed class CompositorService : IDisposable
         IReadOnlyDictionary<BodyPart, LayerLook> Looks, IReadOnlyDictionary<BodyPart, IReadOnlyList<(OverlaySource Source, int Opacity)>> PluginSources,
         IReadOnlyList<MaterialPlan> Materials, string Signature, IReadOnlySet<string> ReadPaths);
 
-    /// Waiting for Penumbra to serve (or stop serving) our file for <see cref="GamePath"/>, then redraw.
-    private sealed record PendingLive(string GamePath, string? ExpectedFile, DateTime Deadline);
+    /// Waiting for Penumbra to serve (or stop serving) our file for <see cref="GamePath"/>, then show the change: in place
+    /// when <see cref="InPlace"/> (body textures only), else with a redraw.
+    private sealed record PendingLive(string GamePath, string? ExpectedFile, DateTime Deadline, bool InPlace);
+
+    /// After an in-place refresh: waiting for the character to load <see cref="ExpectedFile"/> for <see cref="GamePath"/>
+    /// (or, when null, anything but our own output), else redraw at <see cref="Deadline"/>.
+    private sealed record PendingVerify(string GamePath, string? ExpectedFile, DateTime Deadline);
 
     private readonly PenumbraIpc penumbra;
     private readonly LayerState layers;
@@ -111,6 +123,18 @@ public sealed class CompositorService : IDisposable
     private DateTime? dueAt;
     private CancellationTokenSource? running;
     private PendingLive? pendingLive;
+    private PendingVerify? pendingVerify;
+    private DateTime nextVerifyCheck;
+    /// Face texture game paths the published composite redirects: changing one needs a redraw (faces aren't gear).
+    private HashSet<string> publishedFacePaths = new(StringComparer.OrdinalIgnoreCase);
+    private bool lastUnpublishedHadFace;
+
+    /// A scheduled run was asked for by something other than drying or drips (design D2); without it, the run waits
+    /// while the wearer is emoting.
+    private bool pendingUrgent;
+    /// Set by <see cref="LayerState.PartsChanged"/> for the <see cref="LayerState.Changed"/> that follows it.
+    private bool nextChangeTimerOnly;
+    private bool holding;
 
     /// Collection the managed mod currently carries redirects for (null = manifest empty).
     private Guid? publishedCollection;
@@ -147,13 +171,15 @@ public sealed class CompositorService : IDisposable
 
     private readonly Configuration configuration;
     private readonly ProteusIpc proteus;
+    private readonly GlamourerIpc glamourer;
     private readonly OverlayPackService pack;
 
     public CompositorService(PenumbraIpc penumbra, LayerState layers, IDataManager data, OverlaySources overlaySources,
                              Configuration configuration, ProteusIpc proteus, PluginOverlays pluginOverlays,
-                             ManagedMod managedMod)
+                             ManagedMod managedMod, GlamourerIpc glamourer)
     {
         this.managedMod = managedMod;
+        this.glamourer = glamourer;
         this.pluginOverlays = pluginOverlays;
         this.penumbra = penumbra;
         this.layers = layers;
@@ -173,6 +199,7 @@ public sealed class CompositorService : IDisposable
         }
         catch { /* best effort */ }
 
+        layers.PartsChanged += OnPartsChanged;
         layers.Changed += OnLayersChanged;
         overlaySources.Changed += OnOverlayChanged;
         pluginOverlays.Changed += OnPluginOverlaysChanged;
@@ -188,6 +215,7 @@ public sealed class CompositorService : IDisposable
 
     public void Dispose()
     {
+        layers.PartsChanged -= OnPartsChanged;
         layers.Changed -= OnLayersChanged;
         overlaySources.Changed -= OnOverlayChanged;
         pluginOverlays.Changed -= OnPluginOverlaysChanged;
@@ -200,6 +228,7 @@ public sealed class CompositorService : IDisposable
 
         running?.Cancel();
         pendingLive = null;
+        pendingVerify = null;
         // Leave the managed mod empty so the skin is bare while the plugin is off.
         if (Unpublish()) penumbra.RedrawPlayer();
     }
@@ -209,14 +238,26 @@ public sealed class CompositorService : IDisposable
         Plugin.Log.Information(text);
     }
 
+    private void OnPartsChanged(IReadOnlyList<PartDelta> deltas, LayerChange change)
+        => nextChangeTimerOnly = change.Cause is ChangeCause.Dry or ChangeCause.Drip;
+
     private void OnLayersChanged()
     {
         warnedBibo = false;
         warnedPenumbra = false;
-        Schedule();
+        // Login raises Changed without PartsChanged: urgent.
+        Schedule(urgent: !nextChangeTimerOnly);
+        nextChangeTimerOnly = false;
     }
 
-    public void Schedule() => dueAt = DateTime.UtcNow + Debounce;
+    /// Re-plan soon (debounced). Anything but drying and drips is urgent: it is shown even while the wearer is emoting.
+    public void Schedule() => Schedule(urgent: true);
+
+    private void Schedule(bool urgent)
+    {
+        if (urgent) pendingUrgent = true;
+        dueAt = DateTime.UtcNow + Debounce;
+    }
 
     /// The wearer changed some custom art. Recomposite; the plan signature carries each layered part's art, so this
     /// republishes only when a layered part's art changed.
@@ -367,6 +408,7 @@ public sealed class CompositorService : IDisposable
     {
         running?.Cancel();
         pendingLive = null;
+        pendingVerify = null;
         Unpublish();
         lastSignature = null;
         ReleaseCache("logged out");
@@ -397,7 +439,24 @@ public sealed class CompositorService : IDisposable
             PollLive();
             return;   // nothing else runs until Penumbra has caught up with the last manifest
         }
+        if (pendingVerify != null)
+        {
+            PollVerify();
+            return;   // nor until an in-place refresh has shown (or a redraw replaced it)
+        }
         if (dueAt is not { } due || DateTime.UtcNow < due) return;
+        // Drying and drips wait while the wearer is emoting, so the animation isn't restarted (design D3).
+        if (!pendingUrgent && EmoteGate.IsBusy())
+        {
+            if (!holding) Note("Holding timer changes while emoting.");
+            holding = true;
+            dueAt = DateTime.UtcNow + HoldPoll;
+            return;
+        }
+        if (holding) Note("Emote ended - showing the held timer changes.");
+        holding = false;
+        Plugin.Log.Debug($"Compositor run ({(pendingUrgent ? "urgent" : "timers only")}).");
+        pendingUrgent = false;
         dueAt = null;
         if (!Plugin.ClientState.IsLoggedIn || Plugin.ObjectTable.LocalPlayer == null)
         {
@@ -498,7 +557,7 @@ public sealed class CompositorService : IDisposable
             if (Unpublish())
             {
                 Note("All clean - emptied the Cummy mod.");
-                RedrawWhenLive(lastUnpublishedPath, null);
+                RedrawWhenLive(lastUnpublishedPath, null, inPlace: !lastUnpublishedHadFace);
             }
             Prune();
             return;
@@ -552,7 +611,7 @@ public sealed class CompositorService : IDisposable
         if (bibo.Count == 0 && faces.Count == 0)
         {
             running?.Cancel();
-            if (Unpublish()) RedrawWhenLive(lastUnpublishedPath, null);
+            if (Unpublish()) RedrawWhenLive(lastUnpublishedPath, null, inPlace: !lastUnpublishedHadFace);
             lastSignature = noBibo ? "no-bibo" : "no-face";
             Status = noBibo ? "No Bibo body" : "No face found";
             return;
@@ -954,6 +1013,13 @@ public sealed class CompositorService : IDisposable
         // A path whose file changed proves the reload landed once it resolves to the new file.
         var changedPath = files.Keys.FirstOrDefault(k => !publishedFiles.TryGetValue(k, out var was)
                                                          || !string.Equals(was, files[k], StringComparison.OrdinalIgnoreCase));
+        // Faces aren't gear: a change touching a face texture (added, changed or removed) needs a redraw.
+        var facePaths = plan.Materials.Where(m => m.Face != null).SelectMany(m => m.Slots).Select(s => s.GamePath)
+                            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var changedKeys = files.Keys.Where(k => !publishedFiles.TryGetValue(k, out var was)
+                                                || !string.Equals(was, files[k], StringComparison.OrdinalIgnoreCase))
+                               .Concat(publishedFiles.Keys.Where(k => !files.ContainsKey(k)));
+        var inPlace = !changedKeys.Any(k => facePaths.Contains(k) || publishedFacePaths.Contains(k));
         var reload = managedMod.SetRedirects(files);
         if (reload is not (PenumbraApiEc.Success or PenumbraApiEc.NothingChanged))
         {
@@ -969,6 +1035,7 @@ public sealed class CompositorService : IDisposable
 
         publishedCollection = plan.Collection;
         publishedFiles = files;
+        publishedFacePaths = facePaths;
         var changed = plan.Signature != lastSignature;
         lastSignature = plan.Signature;
         lastReadPaths = plan.ReadPaths;
@@ -980,8 +1047,8 @@ public sealed class CompositorService : IDisposable
 
         // Re-publishing identical content (after a probe) needs no redraw: those textures are already on screen.
         if (!changed) return;
-        if (changedPath != null) RedrawWhenLive(changedPath, redirects[changedPath]);
-        else penumbra.RedrawPlayer();
+        if (changedPath != null) RedrawWhenLive(changedPath, redirects[changedPath], inPlace);
+        else penumbra.RedrawPlayer();   // only removals: no path to prove the reload by
     }
 
     /// Empties the managed mod. True when it carried redirects.
@@ -990,21 +1057,62 @@ public sealed class CompositorService : IDisposable
         if (publishedCollection == null || modDir == null) return false;
         if (managedMod.SetRedirects(new Dictionary<string, string>()) == PenumbraApiEc.UnknownError) return false;
         lastUnpublishedPath = publishedFiles.Keys.FirstOrDefault();
+        lastUnpublishedHadFace = publishedFacePaths.Count > 0;
+        publishedFacePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         publishedCollection = null;
         publishedFiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         return true;
     }
 
-    /// Redraw once Penumbra resolves <paramref name="gamePath"/> to <paramref name="expectedFile"/>, or - when
-    /// <paramref name="expectedFile"/> is null (we just emptied the mod) - to anything but our own files.
-    private void RedrawWhenLive(string? gamePath, string? expectedFile)
+    /// Show the change once Penumbra resolves <paramref name="gamePath"/> to <paramref name="expectedFile"/>, or - when
+    /// <paramref name="expectedFile"/> is null (we just emptied the mod) - to anything but our own files: in place when
+    /// <paramref name="inPlace"/>, else with a redraw.
+    private void RedrawWhenLive(string? gamePath, string? expectedFile, bool inPlace)
     {
         if (gamePath == null)
         {
             penumbra.RedrawPlayer();
             return;
         }
-        pendingLive = new PendingLive(gamePath, expectedFile, DateTime.UtcNow + LiveTimeout);
+        pendingLive = new PendingLive(gamePath, expectedFile, DateTime.UtcNow + LiveTimeout, inPlace);
+    }
+
+    /// Refreshes the body in place through Glamourer when <paramref name="inPlace"/> and Glamourer takes it, then
+    /// checks that it showed (<see cref="PollVerify"/>); otherwise redraws.
+    private void ShowChange(string gamePath, string? expectedFile, bool inPlace)
+    {
+        if (inPlace && glamourer.ReapplyEquipment())
+        {
+            Plugin.Log.Debug($"Refreshing in place ({Path.GetFileName(gamePath)}).");
+            pendingVerify = new PendingVerify(gamePath, expectedFile, DateTime.UtcNow + VerifyTimeout);
+            nextVerifyCheck = DateTime.UtcNow + VerifyPoll;
+            return;
+        }
+        Plugin.Log.Debug($"Redrawing ({(inPlace ? "Glamourer can't refresh in place" : "face changed")}).");
+        penumbra.RedrawPlayer();
+    }
+
+    /// Whether the character now has the expected file loaded for the refreshed path; redraws once the refresh has had
+    /// its time. A path nothing has loaded counts as shown: whatever loads it next gets the new file.
+    private void PollVerify()
+    {
+        if (DateTime.UtcNow < nextVerifyCheck) return;
+        nextVerifyCheck = DateTime.UtcNow + VerifyPoll;
+        var pending = pendingVerify!;
+        var loaded = penumbra.GetPlayerLoadedFiles(pending.GamePath);
+        var shown = loaded != null && (pending.ExpectedFile != null
+            ? loaded.Count == 0 || loaded.Any(f => SamePath(f, pending.ExpectedFile) || upstream?.IsStackedOutput(f) == true)
+            : loaded.All(f => upstream == null || !upstream.IsOwnOutput(f)));
+        if (shown)
+        {
+            pendingVerify = null;
+            Plugin.Log.Debug($"In-place refresh showed {Path.GetFileName(pending.GamePath)}.");
+            return;
+        }
+        if (DateTime.UtcNow < pending.Deadline) return;
+        pendingVerify = null;
+        Note($"In-place refresh did not take for {Path.GetFileName(pending.GamePath)} - redrawing.");
+        penumbra.RedrawPlayer();
     }
 
     private void PollLive()
@@ -1025,7 +1133,8 @@ public sealed class CompositorService : IDisposable
                + $"{LiveTimeout.TotalSeconds:0}s - redrawing anyway. Another mod may outrank Cummy for this texture.");
             Plugin.Log.Warning($"Cummy mod not live for {pending.GamePath}: resolves to {resolved ?? "game data"}.");
         }
-        penumbra.RedrawPlayer();
+        // Not live: an in-place refresh would load the old file again, so redraw as before.
+        ShowChange(pending.GamePath, pending.ExpectedFile, pending.InPlace && live);
     }
 
     private static bool SamePath(string a, string b)

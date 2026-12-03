@@ -7,12 +7,11 @@ namespace Cummy.State;
 
 /// Dripping (opt-in): layered parts drip downhill onto the parts below them, one stage per drip, never past the highest
 /// stage among a part's sources. Each receiving part has its own countdown, kept in memory only, so nothing drips while
-/// logged out and countdowns start afresh on login and plugin load. Blocked parts are never dripped on (dams).
+/// logged out and countdowns start afresh on login and plugin load. Blocked parts are never dripped on (dams). This
+/// service keeps the countdowns; TimedChangesService decides when due drips land (with drying, batched).
 /// Framework thread.
 public sealed class DripService : IDisposable
 {
-    private static readonly TimeSpan CheckInterval = TimeSpan.FromSeconds(1);
-
     /// Source -> the parts it drips onto. Hands and feet are sinks; Full Body takes no part.
     private static readonly (BodyPart From, BodyPart[] To)[] Flow =
     [
@@ -39,39 +38,31 @@ public sealed class DripService : IDisposable
     private readonly Configuration config;
     private readonly LayerState layers;
     private readonly Dictionary<BodyPart, DateTime> dueAt = new();
-    private DateTime nextCheck = DateTime.MinValue;
 
     public DripService(Configuration config, LayerState layers)
     {
         this.config = config;
         this.layers = layers;
-        Plugin.Framework.Update += OnUpdate;
         Plugin.ClientState.Login += Reset;
         Plugin.ClientState.Logout += OnLogout;
     }
 
     public void Dispose()
     {
-        Plugin.Framework.Update -= OnUpdate;
         Plugin.ClientState.Login -= Reset;
         Plugin.ClientState.Logout -= OnLogout;
     }
 
-    /// The parts with a drip coming, soonest first, and how long until it lands.
-    public IReadOnlyList<(BodyPart Part, TimeSpan In)> Pending()
-    {
-        var now = DateTime.UtcNow;
-        return dueAt.OrderBy(kv => kv.Value)
-                    .Select(kv => (kv.Key, kv.Value > now ? kv.Value - now : TimeSpan.Zero))
-                    .ToList();
-    }
+    /// The parts with a drip coming and when each is due (before batching).
+    public IReadOnlyDictionary<BodyPart, DateTime> Due => dueAt;
 
 #if DEBUG
     /// Debug builds only: every pending drip lands now.
     public void DripNow()
     {
-        foreach (var part in dueAt.Keys.ToList()) dueAt[part] = DateTime.MinValue;
-        Check(DateTime.UtcNow);
+        var now = DateTime.UtcNow;
+        Refresh(now);
+        Land(dueAt.Keys.ToList(), now);
     }
 #endif
 
@@ -79,15 +70,8 @@ public sealed class DripService : IDisposable
 
     private void OnLogout(int type, int code) => Reset();
 
-    private void OnUpdate(IFramework framework)
-    {
-        var now = DateTime.UtcNow;
-        if (now < nextCheck) return;
-        nextCheck = now + CheckInterval;
-        Check(now);
-    }
-
-    private void Check(DateTime now)
+    /// Starts a countdown for every part that became eligible and drops those that no longer are. Lands nothing.
+    public void Refresh(DateTime now)
     {
         if (!config.DripEnabled || layers.Current is not { } data)
         {
@@ -107,15 +91,27 @@ public sealed class DripService : IDisposable
                 dueAt.Remove(part);
                 continue;
             }
-            if (!dueAt.TryGetValue(part, out var due))
+            if (!dueAt.ContainsKey(part)) dueAt[part] = now + interval;
+        }
+    }
+
+    /// Lands the drips on <paramref name="parts"/> (each up to its cap right now), restarting the countdown of each part
+    /// that can still take more. Caps come from the stages before any of these drips, so a drip never runs on down a
+    /// chain at once.
+    public void Land(IReadOnlyCollection<BodyPart> parts, DateTime now)
+    {
+        if (!config.DripEnabled || layers.Current is not { } data || parts.Count == 0) return;
+        var stages = Sources.Keys.Concat(Sources.Values.SelectMany(s => s)).Distinct().ToDictionary(p => p, layers.Stage);
+        var caps = parts.Where(Sources.ContainsKey).ToDictionary(p => p, p => Cap(p, Sources[p], data.BlockMask, stages));
+        foreach (var (part, cap) in caps)
+        {
+            if (cap == 0)
             {
-                dueAt[part] = now + interval;
+                dueAt.Remove(part);
                 continue;
             }
-            if (now < due) continue;
-
             layers.Drip(part, cap);
-            if (cap > layers.Stage(part)) dueAt[part] = now + interval;
+            if (cap > layers.Stage(part)) dueAt[part] = now + config.DripInterval;
             else dueAt.Remove(part);
         }
     }

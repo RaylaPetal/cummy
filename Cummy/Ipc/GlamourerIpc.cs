@@ -20,6 +20,7 @@ public sealed class GlamourerIpc : IDisposable
     private readonly ApiVersion apiVersion;
     private readonly GetState getState;
     private readonly SetItem setItem;
+    private readonly ReapplyState reapplyState;
     private readonly EventSubscriber initializedSub;
     private readonly EventSubscriber disposedSub;
     private readonly EventSubscriber<nint, StateChangeType> stateChangedSub;
@@ -41,6 +42,7 @@ public sealed class GlamourerIpc : IDisposable
         apiVersion = new ApiVersion(pi);
         getState = new GetState(pi);
         setItem = new SetItem(pi);
+        reapplyState = new ReapplyState(pi);
         initializedSub = Initialized.Subscriber(pi, () => SetAvailable(Check()));
         disposedSub = Disposed.Subscriber(pi, () => SetAvailable(false));
         stateChangedSub = StateChangedWithType.Subscriber(pi, (actor, _) => OnLocalState(actor));
@@ -113,6 +115,26 @@ public sealed class GlamourerIpc : IDisposable
         {
             Plugin.Log.Warning(ex, $"Glamourer GetState failed for {slot}.");
             return null;
+        }
+    }
+
+    /// Reloads the local player's equipment in place (Glamourer's in-place gear reload, as Proteus' "In-place reload"
+    /// does): the body's equipment models and their skin materials load again without redrawing the character, so the
+    /// current animation keeps playing. False when Glamourer is missing or refused.
+    public bool ReapplyEquipment()
+    {
+        if (!IsAvailable) return false;
+        try
+        {
+            var ec = reapplyState.Invoke(0, 0, ApplyFlag.Once | ApplyFlag.Equipment);
+            if (ec is GlamourerApiEc.Success or GlamourerApiEc.NothingDone) return true;
+            Plugin.Log.Warning($"Glamourer ReapplyState: {ec}");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.Warning(ex, "Glamourer ReapplyState failed.");
+            return false;
         }
     }
 

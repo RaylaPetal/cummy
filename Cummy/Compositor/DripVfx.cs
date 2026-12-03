@@ -26,6 +26,9 @@ public sealed class DripVfx : IDisposable
     private readonly string assetsDir;
     private bool assetsCopied;
     private string? patchedRace;
+    /// A timer-caused update waiting for the wearer's emote to end (its redraw would restart the animation).
+    private bool held;
+    private DateTime nextGateCheck;
 
     public DripVfx(ManagedMod mod, DripRings rings, PenumbraIpc penumbra)
     {
@@ -42,14 +45,43 @@ public sealed class DripVfx : IDisposable
     {
         rings.AssignmentChanged -= Update;
         penumbra.Ready -= Update;
+        if (held) Plugin.Framework.Update -= WaitForGate;
         // Nothing of the drip stays in the mod while the plugin is off.
         mod.SetDrip(new Dictionary<string, string>(), [], out _);
     }
 
     private static string Vfx(int id) => $"{AccessoryRoot}/vfx/eff/va{id:D4}.avfx";
 
-    /// Puts exactly the assigned holes' drip into the mod (nothing when none runs).
+    /// Puts exactly the assigned holes' drip into the mod (nothing when none runs). A creampie that ran out on its own
+    /// waits while the wearer is emoting; anything else applies at once, together with what was waiting.
     public void Update()
+    {
+        if (rings.LastChangeByTimer && EmoteGate.IsBusy())
+        {
+            if (!held)
+            {
+                held = true;
+                Plugin.Framework.Update += WaitForGate;
+                Plugin.Log.Information("Drip ended while emoting - removing its effect when the emote ends.");
+            }
+            return;
+        }
+        if (held)
+        {
+            held = false;
+            Plugin.Framework.Update -= WaitForGate;
+        }
+        Apply();
+    }
+
+    private void WaitForGate(Dalamud.Plugin.Services.IFramework framework)
+    {
+        if (DateTime.UtcNow < nextGateCheck) return;
+        nextGateCheck = DateTime.UtcNow + TimeSpan.FromMilliseconds(500);
+        if (!EmoteGate.IsBusy()) Update();
+    }
+
+    private void Apply()
     {
         if (!mod.Ensure()) return;   // Penumbra not ready: penumbra.Ready runs this again
         var active = rings.Assignment;

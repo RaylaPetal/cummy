@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using Dalamud.Plugin;
 using Penumbra.Api.Enums;
@@ -164,6 +165,25 @@ public sealed class PenumbraIpc : IDisposable
                     if (p.EndsWith(".mtrl", StringComparison.OrdinalIgnoreCase))
                         paths.Add(p);
             return paths;
+        }
+        catch (Exception ex) { Plugin.Log.Warning(ex, "GetGameObjectResourcePaths failed"); return null; }
+    }
+
+    /// The files the local player's draw object currently has loaded for <paramref name="gamePath"/> (disk paths, or the
+    /// game path itself for game data). Empty when nothing is loaded for it; null when Penumbra can't say. Framework thread
+    /// only.
+    public List<string>? GetPlayerLoadedFiles(string gamePath)
+    {
+        if (!IsAvailable) return null;
+        try
+        {
+            var dict = getGameObjectResourcePaths.Invoke(0)[0];
+            if (dict == null) return null;
+            var files = new List<string>();
+            foreach (var (file, gamePaths) in dict)
+                if (gamePaths.Contains(gamePath, StringComparer.OrdinalIgnoreCase))
+                    files.Add(file);
+            return files;
         }
         catch (Exception ex) { Plugin.Log.Warning(ex, "GetGameObjectResourcePaths failed"); return null; }
     }

@@ -70,7 +70,22 @@ public sealed class DripRings : IDisposable
     /// The ring slot carrying each dripping hole's effect (holes left out don't show: no usable slot).
     public IReadOnlyDictionary<Hole, ApiEquipSlot> Assignment => assignment;
 
-    private void OnChanged(Hole hole, bool active, int secondsLeft, CreampieCause cause, string name, string world) => Reconcile();
+    /// True while <see cref="AssignmentChanged"/> is raised for a creampie that ran out on its own (a timer, not a
+    /// person): the drip effect's redraw may then wait for an emote to end.
+    public bool LastChangeByTimer { get; private set; }
+
+    private void OnChanged(Hole hole, bool active, int secondsLeft, CreampieCause cause, string name, string world)
+    {
+        LastChangeByTimer = !active && cause == CreampieCause.Timer;
+        try
+        {
+            Reconcile();
+        }
+        finally
+        {
+            LastChangeByTimer = false;
+        }
+    }
 
     /// The preferred slot for each dripping hole, else the other one; slots given up are skipped, and the most recent
     /// creampie picks first.

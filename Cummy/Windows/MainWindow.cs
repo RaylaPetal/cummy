@@ -21,17 +21,17 @@ public sealed class MainWindow : ThemedWindow
     private readonly LayerState layers;
     private readonly PairingService pairing;
     private readonly CompositorService compositor;
-    private readonly DripService drip;
+    private readonly TimedChangesService timed;
     private readonly LayerPickerWindow picker;
 
     private readonly CreampieService creampies;
 
     public MainWindow(Configuration configuration, LayerState layers, PairingService pairing, CompositorService compositor,
-                      DripService drip, LayerPickerWindow picker, Action openSettings, CreampieService creampies)
+                      TimedChangesService timed, LayerPickerWindow picker, Action openSettings, CreampieService creampies)
         : base("Cummy###CummyMain")
     {
         this.creampies = creampies;
-        this.drip = drip;
+        this.timed = timed;
         this.configuration = configuration;
         this.layers = layers;
         this.pairing = pairing;
@@ -224,7 +224,7 @@ public sealed class MainWindow : ThemedWindow
                 ImGui.AlignTextToFramePadding();
                 ImGui.TextUnformatted(part.DisplayName());
 
-                var pills = data.LayeredAt.TryGetValue(part.Id(), out var at) ? Pills(at) : [];
+                var pills = data.LayeredAt.TryGetValue(part.Id(), out var at) ? Pills(part, at) : [];
                 if (part.StageCount() > 1)
                     pills = [($"stage {layers.Stage(part)}/{part.StageCount()}", PillTone.Accent), .. pills];
                 var spacing = ImGui.GetStyle().ItemSpacing.X;
@@ -247,7 +247,7 @@ public sealed class MainWindow : ThemedWindow
         }
 
         // Where the layers are about to drip (only while dripping is on: the service keeps no countdowns otherwise).
-        foreach (var (part, wait) in drip.Pending())
+        foreach (var (part, wait) in timed.DripPending())
             Ui.Muted($"{part.DisplayName()}: starts dripping in {(wait < TimeSpan.FromMinutes(1) ? "<1m" : Ui.Span(wait))}");
     }
 
@@ -256,12 +256,14 @@ public sealed class MainWindow : ThemedWindow
         if (layers.Clean(part, LayerChange.Of(ChangeCause.Clean))) Notifier.Info($"Wiped the cum off your {part.DisplayName().ToLowerInvariant()}.");
     }
 
-    /// "12m ago", plus the time left before it dries when drying off is on (amber in its last 5 minutes).
-    private (string Text, PillTone Tone)[] Pills(DateTime layeredAtUtc)
+    /// "12m ago", plus the time left before it dries when drying off is on (amber in its last 5 minutes). The drying time
+    /// is when it actually lands, batched with other timed changes.
+    private (string Text, PillTone Tone)[] Pills(BodyPart part, DateTime layeredAtUtc)
     {
         var ago = ($"{Ui.Span(DateTime.UtcNow - layeredAtUtc)} ago", PillTone.Fresh);
         if (!configuration.DryOffEnabled) return [ago];
-        var dryAt = layeredAtUtc + TimeSpan.FromMinutes(Math.Max(Configuration.MinDryMinutes, configuration.DryOffMinutes));
+        var dryAt = timed.DryLanding(part)
+                    ?? layeredAtUtc + TimeSpan.FromMinutes(Math.Max(Configuration.MinDryMinutes, configuration.DryOffMinutes));
         var left = dryAt - DateTime.UtcNow;
         var dry = left > TimeSpan.Zero
             ? ($"dries in {Ui.Span(left)}", left < TimeSpan.FromMinutes(5) ? PillTone.Drying : PillTone.Neutral)

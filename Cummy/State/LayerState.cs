@@ -26,10 +26,7 @@ public readonly record struct PartDelta(BodyPart Part, int Old, int New);
 /// compositor listens to.
 public sealed class LayerState : IDisposable
 {
-    private static readonly TimeSpan DryCheckInterval = TimeSpan.FromSeconds(30);
-
     private readonly Configuration config;
-    private DateTime nextDryCheck = DateTime.MinValue;
 
     public event Action? Changed;
 
@@ -47,14 +44,12 @@ public sealed class LayerState : IDisposable
     public LayerState(Configuration config)
     {
         this.config = config;
-        Plugin.Framework.Update += OnUpdate;
         Plugin.ClientState.Login += OnLogin;
         Plugin.ClientState.Logout += OnLogout;
     }
 
     public void Dispose()
     {
-        Plugin.Framework.Update -= OnUpdate;
         Plugin.ClientState.Login -= OnLogin;
         Plugin.ClientState.Logout -= OnLogout;
     }
@@ -264,7 +259,6 @@ public sealed class LayerState : IDisposable
     private void OnLogin()
     {
         // Dry off whatever expired while offline, then let the compositor re-apply what's left.
-        nextDryCheck = DateTime.MinValue;
         Plugin.Framework.RunOnTick(() =>
         {
             DryOff();
@@ -283,21 +277,38 @@ public sealed class LayerState : IDisposable
         Raise(() => CharacterChanged?.Invoke(false));
     }
 
-    private void OnUpdate(IFramework framework)
+    private TimeSpan DryTime => TimeSpan.FromMinutes(Math.Max(Configuration.MinDryMinutes, config.DryOffMinutes));
+
+    /// When each layered part dries off, while drying off is on (nothing otherwise). TimedChangesService decides when
+    /// they actually land.
+    public IEnumerable<(BodyPart Part, DateTime DueUtc)> DryDue()
     {
-        var now = DateTime.UtcNow;
-        if (now < nextDryCheck) return;
-        nextDryCheck = now + DryCheckInterval;
-        DryOff();
+        if (!config.DryOffEnabled || Current is not { } data) yield break;
+        foreach (var (id, at) in data.LayeredAt.ToList())
+            if (BodyParts.TryParseId(id, out var part))
+                yield return (part, at + DryTime);
     }
 
-    /// Cleans every part (whole, whatever its stage) layered or advanced longer ago than the drying time.
+    /// Dries off <paramref name="parts"/> (whole, whatever their stage) whose drying time has passed, in one commit.
+    public void DryParts(IEnumerable<BodyPart> parts)
+    {
+        if (!config.DryOffEnabled || Current is not { } data) return;
+        var cutoff = DateTime.UtcNow - DryTime;
+        var ids = parts.Select(p => p.Id()).ToHashSet();
+        Dry(data, data.LayeredAt.Where(kv => ids.Contains(kv.Key) && kv.Value <= cutoff).Select(kv => kv.Key).ToList());
+    }
+
+    /// Cleans every part (whole, whatever its stage) layered or advanced longer ago than the drying time: on login, for
+    /// time that passed while offline.
     private void DryOff()
     {
         if (!config.DryOffEnabled || Current is not { } data || data.LayeredAt.Count == 0) return;
+        var cutoff = DateTime.UtcNow - DryTime;
+        Dry(data, data.LayeredAt.Where(kv => kv.Value <= cutoff).Select(kv => kv.Key).ToList());
+    }
 
-        var cutoff = DateTime.UtcNow - TimeSpan.FromMinutes(Math.Max(Configuration.MinDryMinutes, config.DryOffMinutes));
-        var dried = data.LayeredAt.Where(kv => kv.Value <= cutoff).Select(kv => kv.Key).ToList();
+    private void Dry(CharacterData data, List<string> dried)
+    {
         if (dried.Count == 0) return;
 
         var before = Stages();
