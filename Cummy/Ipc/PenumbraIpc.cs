@@ -52,6 +52,10 @@ public sealed class PenumbraIpc : IDisposable
     /// Carries what changed, the collection id and the mod's folder (empty for changes to several mods at once).
     public event Action<ModSettingChange, Guid, string>? ModSettingsChanged;
 
+    /// Someone else changed the Cummy mod's settings (enabled state, priority, options) in a collection: another plugin
+    /// (Proteus' design binding, Glamourer) may have deselected the layers. Carries the collection id.
+    public event Action<Guid>? ManagedModSettingsChanged;
+
     /// The local player was redrawn by someone else (not our own redraw).
     public event Action? PlayerRedrawn;
 
@@ -79,7 +83,15 @@ public sealed class PenumbraIpc : IDisposable
         {
             // Our own mod changes come back as events, and Glamourer re-applies its temporary settings in reaction to
             // them; both land inside the echo window.
-            if (IsOwnEcho() || string.Equals(modDir, ManagedModName, StringComparison.OrdinalIgnoreCase)) return;
+            if (string.Equals(modDir, ManagedModName, StringComparison.OrdinalIgnoreCase))
+            {
+                // Our own mod: never the skin changing, but a settings change we didn't make has to be checked (edits are
+                // our own reloads). Our own option writes come back here too; the check finds nothing to do for them.
+                if (change is not (ModSettingChange.Edited or ModSettingChange.TemporaryMod))
+                    ManagedModSettingsChanged?.Invoke(collection);
+                return;
+            }
+            if (IsOwnEcho()) return;
             ModSettingsChanged?.Invoke(change, collection, modDir ?? "");
         });
         gameObjectRedrawnSub = GameObjectRedrawn.Subscriber(pi, (_, index) =>
@@ -165,25 +177,6 @@ public sealed class PenumbraIpc : IDisposable
                     if (p.EndsWith(".mtrl", StringComparison.OrdinalIgnoreCase))
                         paths.Add(p);
             return paths;
-        }
-        catch (Exception ex) { Plugin.Log.Warning(ex, "GetGameObjectResourcePaths failed"); return null; }
-    }
-
-    /// The files the local player's draw object currently has loaded for <paramref name="gamePath"/> (disk paths, or the
-    /// game path itself for game data). Empty when nothing is loaded for it; null when Penumbra can't say. Framework thread
-    /// only.
-    public List<string>? GetPlayerLoadedFiles(string gamePath)
-    {
-        if (!IsAvailable) return null;
-        try
-        {
-            var dict = getGameObjectResourcePaths.Invoke(0)[0];
-            if (dict == null) return null;
-            var files = new List<string>();
-            foreach (var (file, gamePaths) in dict)
-                if (gamePaths.Contains(gamePath, StringComparer.OrdinalIgnoreCase))
-                    files.Add(file);
-            return files;
         }
         catch (Exception ex) { Plugin.Log.Warning(ex, "GetGameObjectResourcePaths failed"); return null; }
     }

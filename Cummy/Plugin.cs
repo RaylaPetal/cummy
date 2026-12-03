@@ -93,7 +93,7 @@ public sealed class Plugin : IDalamudPlugin
         dripRings = new DripRings(Configuration, layers, creampies, glamourer);
         dripVfx = new DripVfx(managedMod, dripRings, penumbra);   // rebuilds the effects before the rings move
         compositor = new CompositorService(penumbra, layers, DataManager, overlaySources, Configuration, proteus, pluginOverlays,
-                                           managedMod, glamourer);
+                                           managedMod);
         moodles = new MoodlesIpc(PluginInterface);
         moodleService = new MoodleService(Configuration, layers, pairing, moodles);
         relay = new PluginRelay(Configuration, layers, sender, listener);

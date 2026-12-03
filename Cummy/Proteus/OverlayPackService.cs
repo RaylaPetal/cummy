@@ -141,6 +141,8 @@ public sealed class OverlayPackService
             var write = selection != lastSelection
                         || penumbra.GetSelectedOptions(collection, ManagedMod.Folder, GroupName) is not { } current
                         || !current.ToHashSet(StringComparer.Ordinal).SetEquals(names);
+            // A settings change we didn't make may also have disabled the mod or moved its priority.
+            if (!managedMod.Enable(collection)) return;
             if (write)
             {
                 if (!managedMod.Enable(collection) || !penumbra.SetModOptions(collection, ManagedMod.Folder, GroupName, names))
@@ -167,6 +169,9 @@ public sealed class OverlayPackService
     private bool EnsureMod(IReadOnlyList<PluginOverlay> plugins)
         => managedMod.Ensure()
            && managedMod.SetOptions(Parts.Select(p => p.DisplayName()).Concat(plugins.Select(OptionName)).ToList());
+
+    /// Another plugin may have changed the mod's selection: check it on the next <see cref="Apply"/>.
+    public void MarkSelectionStale() => selectionVerified = false;
 
     /// Penumbra re-read the mod (after every composite of the face, or an option change): check the selection again, in
     /// case the reload reset it. Only once the pack is written and nothing is being written: otherwise the write's

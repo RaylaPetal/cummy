@@ -149,6 +149,9 @@ public sealed class ManagedMod
         Plugin.Log.Information($"The Cummy mod is now named {name}.");
     }
 
+    /// Someone else changed the mod's settings: enable it (at Cummy's priority) again on the next <see cref="Enable"/>.
+    public void ForgetEnabled() => enabledIn.Clear();
+
     /// Enables the mod in <paramref name="collection"/> at Cummy's priority, once per collection per session.
     public bool Enable(Guid collection)
     {
